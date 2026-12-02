@@ -6,18 +6,17 @@ import threading
 import requests
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Form
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from cryptography.fernet import Fernet
 
 app = FastAPI()
 IST = timezone(timedelta(hours=5, minutes=30))
 BASE_URL = "https://rgipterp.in/api"
 
-# Generate or load an encryption key so friends' passwords aren't stored in plain text
 SECRET_KEY = os.environ.get("APP_SECRET_KEY", Fernet.generate_key().decode()).encode()
 cipher = Fernet(SECRET_KEY)
-
 DB_PATH = "users.db"
+
 
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -32,9 +31,53 @@ def init_db():
             )
         """)
 
+
 init_db()
 
-# --- WEB UI FOR YOU & YOUR FRIENDS ---
+
+def login_to_lms(roll_no: str, password: str):
+    """Tries valid RGIPT LMS login endpoints and returns an authenticated Session."""
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8a) AppleWebKit/537.36",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    })
+    endpoints = [
+        f"{BASE_URL}/student/login",
+        f"{BASE_URL}/auth/login",
+        f"{BASE_URL}/users/login",
+        f"{BASE_URL}/login",
+    ]
+    payloads = [
+        {"username": roll_no, "password": password},
+        {"rollNo": roll_no, "password": password},
+    ]
+
+    last_status = None
+    for url in endpoints:
+        for payload in payloads:
+            try:
+                res = s.post(url, json=payload, timeout=12)
+                last_status = f"{res.status_code} at {url}"
+                if res.status_code in (200, 201):
+                    data = res.json()
+                    token = (
+                        data.get("token")
+                        or data.get("accessToken")
+                        or (data.get("data") or {}).get("token")
+                    )
+                    if token:
+                        s.headers["Authorization"] = f"Bearer {token}"
+                    return s, None
+                elif res.status_code == 404:
+                    break  # Try next endpoint URL
+            except Exception as e:
+                last_status = str(e)
+
+    return None, last_status
+
+
 @app.get("/", response_class=HTMLResponse)
 def home(msg: str = ""):
     alert_html = f"<div style='background:#d1fae5;color:#065f46;padding:12px;border-radius:8px;margin-bottom:16px;'>{msg}</div>" if msg else ""
@@ -86,6 +129,7 @@ def home(msg: str = ""):
     </html>
     """
 
+
 @app.post("/register", response_class=HTMLResponse)
 def register(
     roll_no: str = Form(...),
@@ -122,15 +166,34 @@ def register(
             <p><b>Step 1:</b> Install the free <b>ntfy</b> app on your phone.</p>
             <p><b>Step 2:</b> Subscribe to your private topic:<br>
             <code style="display:block;background:#0f172a;padding:10px;border-radius:6px;margin-top:8px;color:#38bdf8;">{topic}</code></p>
+            <p style="margin-top:16px;"><a href="/test-alert/{roll_clean}" style="color:#38bdf8;font-weight:bold;">Run Test Alarm Now &rarr;</a></p>
             <a href="/" style="color:#94a3b8;font-size:14px;">&larr; Update settings</a>
         </div>
     </body>
     </html>
     """
 
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def send_ntfy(topic, title, body, priority="high", bursts=1):
+    for i in range(1, bursts + 1):
+        t = f"{title} ({i}/{bursts})" if bursts > 1 else title
+        try:
+            requests.post(
+                f"https://ntfy.sh/{topic}",
+                data=body.encode("utf-8"),
+                headers={"Title": t, "Priority": priority, "Tags": "rotating_light" if bursts > 1 else "bell"},
+                timeout=10,
+            )
+            if bursts > 1 and i < bursts:
+                time.sleep(2)
+        except Exception:
+            pass
+
 
 @app.get("/test-alert/{roll_no}")
 def test_alert(roll_no: str):
@@ -147,17 +210,13 @@ def test_alert(roll_no: str):
     enc_pwd, topic, start_t, end_t = row
     try:
         pwd = cipher.decrypt(enc_pwd.encode()).decode()
-        s = requests.Session()
-        res = s.post(f"{BASE_URL}/auth/login", json={"username": roll_clean, "password": pwd}, timeout=12)
-        if res.status_code not in (200, 201):
-            return {"ok": False, "error": f"LMS login failed (HTTP {res.status_code}). Check password."}
-
-        token = res.json().get("token") or res.json().get("accessToken")
-        if token:
-            s.headers["Authorization"] = f"Bearer {token}"
+        s, err = login_to_lms(roll_clean, pwd)
+        if not s:
+            return {"ok": False, "error": f"LMS login failed ({err})."}
 
         q_res = s.get(f"{BASE_URL}/student/quizzes", timeout=12)
-        quizzes = q_res.json() if isinstance(q_res.json(), list) else q_res.json().get("quizzes", [])
+        data = q_res.json()
+        quizzes = data if isinstance(data, list) else data.get("quizzes") or data.get("data") or []
 
         send_ntfy(
             topic,
@@ -176,24 +235,11 @@ def test_alert(roll_no: str):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+
 # --- BACKGROUND MULTI-USER MONITOR ---
 sessions = {}
 known_quizzes = {}
 
-def send_ntfy(topic, title, body, priority="high", bursts=1):
-    for i in range(1, bursts + 1):
-        t = f"{title} ({i}/{bursts})" if bursts > 1 else title
-        try:
-            requests.post(
-                f"https://ntfy.sh/{topic}",
-                data=body.encode("utf-8"),
-                headers={"Title": t, "Priority": priority, "Tags": "rotating_light" if bursts > 1 else "bell"},
-                timeout=10,
-            )
-            if bursts > 1 and i < bursts:
-                time.sleep(2)
-        except Exception:
-            pass
 
 def poll_loop():
     while True:
@@ -206,19 +252,14 @@ def poll_loop():
             ).fetchall()
 
         for roll_no, enc_pwd, topic, start_t, end_t in users:
-            # Skip if outside the user's chosen time window (e.g., before 08:00 or after 20:00)
             if not (start_t <= curr_hhmm <= end_t):
                 continue
 
             try:
                 if roll_no not in sessions:
-                    s = requests.Session()
                     pwd = cipher.decrypt(enc_pwd.encode()).decode()
-                    res = s.post(f"{BASE_URL}/auth/login", json={"username": roll_no, "password": pwd}, timeout=12)
-                    if res.status_code in (200, 201):
-                        token = res.json().get("token") or res.json().get("accessToken")
-                        if token:
-                            s.headers["Authorization"] = f"Bearer {token}"
+                    s, _ = login_to_lms(roll_no, pwd)
+                    if s:
                         sessions[roll_no] = s
                     else:
                         continue
@@ -228,7 +269,8 @@ def poll_loop():
                     sessions.pop(roll_no, None)
                     continue
 
-                quizzes = res.json() if isinstance(res.json(), list) else res.json().get("quizzes", [])
+                data = res.json()
+                quizzes = data if isinstance(data, list) else data.get("quizzes") or data.get("data") or []
                 user_cache = known_quizzes.setdefault(roll_no, {})
 
                 for q in quizzes:
@@ -251,5 +293,6 @@ def poll_loop():
                 sessions.pop(roll_no, None)
 
         time.sleep(15)
+
 
 threading.Thread(target=poll_loop, daemon=True).start()
