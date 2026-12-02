@@ -132,6 +132,50 @@ def register(
 def health():
     return {"status": "ok"}
 
+@app.get("/test-alert/{roll_no}")
+def test_alert(roll_no: str):
+    roll_clean = roll_no.strip().upper()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT enc_password, ntfy_topic, start_time, end_time FROM students WHERE roll_no = ?",
+            (roll_clean,),
+        ).fetchone()
+
+    if not row:
+        return {"ok": False, "error": "Roll number not registered yet. Submit the form on / first."}
+
+    enc_pwd, topic, start_t, end_t = row
+    try:
+        pwd = cipher.decrypt(enc_pwd.encode()).decode()
+        s = requests.Session()
+        res = s.post(f"{BASE_URL}/auth/login", json={"username": roll_clean, "password": pwd}, timeout=12)
+        if res.status_code not in (200, 201):
+            return {"ok": False, "error": f"LMS login failed (HTTP {res.status_code}). Check password."}
+
+        token = res.json().get("token") or res.json().get("accessToken")
+        if token:
+            s.headers["Authorization"] = f"Bearer {token}"
+
+        q_res = s.get(f"{BASE_URL}/student/quizzes", timeout=12)
+        quizzes = q_res.json() if isinstance(q_res.json(), list) else q_res.json().get("quizzes", [])
+
+        send_ntfy(
+            topic,
+            f"TEST ALARM: {roll_clean}",
+            f"LMS login verified ({len(quizzes)} past quizzes found). Active window: {start_t}-{end_t} IST.",
+            priority="max",
+            bursts=3,
+        )
+        return {
+            "ok": True,
+            "lms_login": "success",
+            "quizzes_fetched": len(quizzes),
+            "ntfy_topic": topic,
+            "active_window": f"{start_t} to {end_t} IST",
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
 # --- BACKGROUND MULTI-USER MONITOR ---
 sessions = {}
 known_quizzes = {}
